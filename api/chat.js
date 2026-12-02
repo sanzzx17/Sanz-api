@@ -1,7 +1,9 @@
 
 const MODEL = "openai/gpt-oss-20b";
+
 const MAX_CONTEXT_CHARS = 14000;
 const MAX_COMPLETION_TOKENS = 1200;
+const MAX_RETRIES = 1;
 
 const sleep = (ms) =>
   new Promise((resolve) => setTimeout(resolve, ms));
@@ -11,6 +13,7 @@ function getRetryDelay(response, errorData) {
 
   if (header) {
     const seconds = Number(header);
+
     if (Number.isFinite(seconds)) {
       return Math.max(0, seconds * 1000);
     }
@@ -42,7 +45,10 @@ function prepareMessages(body) {
     body.prompt.trim()
   ) {
     messages = [
-      { role: "user", content: body.prompt }
+      {
+        role: "user",
+        content: body.prompt
+      }
     ];
   }
 
@@ -65,13 +71,12 @@ function prepareMessages(body) {
       content: m.content
     }));
 
-  // Pertahankan pesan terbaru, buang pesan lama
-  // jika konteks terlalu besar.
   let total = conversation.reduce(
     (sum, m) => sum + m.content.length,
     0
   );
 
+  // Buang pesan paling lama jika konteks terlalu besar.
   while (
     total > MAX_CONTEXT_CHARS &&
     conversation.length > 1
@@ -80,7 +85,6 @@ function prepareMessages(body) {
     total -= removed.content.length;
   }
 
-  // Batasi satu pesan yang terlalu panjang.
   if (
     conversation.length === 1 &&
     conversation[0].content.length > MAX_CONTEXT_CHARS
@@ -92,7 +96,7 @@ function prepareMessages(body) {
   return [...systemMessages, ...conversation];
 }
 
-export default async function handler(req, res) {
+module.exports = async function handler(req, res) {
   res.setHeader("Cache-Control", "no-store");
 
   if (req.method !== "POST") {
@@ -117,23 +121,35 @@ export default async function handler(req, res) {
     let response;
     let data;
 
-    // Maksimal dua percobaan.
-    for (let attempt = 0; attempt < 2; attempt++) {
-      response = await fetch(
-        "https://api.groq.com/openai/v1/chat/completions",
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "Authorization": `Bearer ${apiKey}`
-          },
-          body: JSON.stringify({
-            model: MODEL,
-            messages,
-            max_completion_tokens: MAX_COMPLETION_TOKENS
-          })
-        }
+    // Request ke Groq, maksimal dua percobaan.
+    for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+      const controller = new AbortController();
+
+      const timeout = setTimeout(
+        () => controller.abort(),
+        60000
       );
+
+      try {
+        response = await fetch(
+          "https://api.groq.com/openai/v1/chat/completions",
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "Authorization": `Bearer ${apiKey}`
+            },
+            body: JSON.stringify({
+              model: MODEL,
+              messages,
+              max_completion_tokens: MAX_COMPLETION_TOKENS
+            }),
+            signal: controller.signal
+          }
+        );
+      } finally {
+        clearTimeout(timeout);
+      }
 
       const responseText = await response.text();
 
@@ -143,17 +159,19 @@ export default async function handler(req, res) {
         data = null;
       }
 
-      // Jika terkena rate limit, tunggu lalu coba sekali lagi.
-      if (response.status === 429 && attempt === 0) {
+      // Jika terkena rate limit, coba ulang sekali.
+      if (
+        response.status === 429 &&
+        attempt < MAX_RETRIES
+      ) {
         const delay = getRetryDelay(response, data);
 
-        console.warn("[SANZ AI] Rate limit, retry", {
+        console.warn("[SANZ AI] Rate limit, mencoba ulang", {
           delayMs: delay
         });
 
-        // Jangan menunggu terlalu lama di serverless.
         if (delay <= 4000) {
-          await sleep(delay + 250);
+          await sleep(delay + 300);
           continue;
         }
       }
@@ -161,11 +179,14 @@ export default async function handler(req, res) {
       break;
     }
 
-    // Rate limit tetap terjadi.
+    // Rate limit masih terjadi.
     if (response.status === 429) {
       const delay = getRetryDelay(response, data);
 
-      console.warn("[SANZ AI] Rate limit masih aktif");
+      console.warn("[SANZ AI] Groq rate limit", {
+        retryAfterMs: delay,
+        message: data?.error?.message
+      });
 
       return res.status(429).json({
         error: "Batas penggunaan Groq tercapai. Coba lagi sebentar.",
@@ -173,7 +194,7 @@ export default async function handler(req, res) {
       });
     }
 
-    // Error dari Groq lainnya.
+    // Error dari Groq.
     if (!response.ok) {
       console.error("[SANZ AI GROQ ERROR]", {
         status: response.status,
@@ -186,6 +207,7 @@ export default async function handler(req, res) {
       });
     }
 
+    // Periksa jawaban AI.
     const reply = data?.choices?.[0]?.message?.content;
 
     if (typeof reply !== "string" || !reply.trim()) {
@@ -204,11 +226,14 @@ export default async function handler(req, res) {
 
   } catch (error) {
     console.error("[SANZ AI BACKEND ERROR]", {
+      name: error.name,
       message: error.message
     });
 
     return res.status(500).json({
-      error: "Terjadi kesalahan pada server SANZ AI"
+      error: error.name === "AbortError"
+        ? "Permintaan AI melewati batas waktu"
+        : "Terjadi kesalahan pada server SANZ AI"
     });
   }
-}
+};
